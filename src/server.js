@@ -65,6 +65,24 @@ export default {
    * @returns {Promise<void>}
    */
   async email(message, env, ctx) {
+    // 精准丢弃高噪营销发件人（跳过 D1 读写与 R2 写入，不影响验证码邮件）
+    const DEFAULT_BLOCKED_SENDERS = ['updates@email.grok.com'];
+    const extraBlocked = String(env?.BLOCKED_SENDERS || '')
+      .split(/[,\s]+/)
+      .map(s => s.trim().toLowerCase())
+      .filter(Boolean);
+    const blockedSenders = [...DEFAULT_BLOCKED_SENDERS, ...extraBlocked];
+    const envelopeFrom = String(message?.from || '').toLowerCase();
+    const headerFrom = String(message?.headers?.get?.('from') || message?.headers?.get?.('From') || '').toLowerCase();
+    const extractedFrom = extractEmail(headerFrom || envelopeFrom).toLowerCase();
+    if (blockedSenders.some(blocked =>
+      extractedFrom === blocked ||
+      envelopeFrom.includes(blocked) ||
+      headerFrom.includes(blocked)
+    )) {
+      return;
+    }
+
     // 获取数据库连接
     let DB;
     try {
