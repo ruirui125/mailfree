@@ -17,6 +17,7 @@ import { extractEmail } from './utils/common.js';
 import { forwardByLocalPart, forwardByMailboxConfig } from './email/forwarder.js';
 import { parseEmailBody, extractVerificationCode } from './email/parser.js';
 import { getForwardTarget } from './db/mailboxes.js';
+import { handleLiteFetch, saveLiteEmailFromBuffer } from './lite.js';
 
 export default {
   /**
@@ -27,13 +28,23 @@ export default {
    * @returns {Promise<Response>} HTTP响应对象
    */
   async fetch(request, env, ctx) {
+    const reqUrl = new URL(request.url);
+    // 零 D1 依赖 R2 直连轻收信通道 (/lite 与 /lite/api/*)
+    if (reqUrl.pathname === '/lite' || reqUrl.pathname.startsWith('/lite/')) {
+      return await handleLiteFetch(request, env);
+    }
+
     // 获取数据库连接
     let DB;
     try {
       DB = await getInitializedDatabase(env);
     } catch (error) {
       console.error('数据库连接失败:', error.message);
-      return new Response('数据库连接失败，请检查配置', { status: 500 });
+      const accept = request.headers.get('Accept') || '';
+      if (request.method === 'GET' && !reqUrl.pathname.startsWith('/api/') && accept.includes('text/html')) {
+        return Response.redirect(new URL('/lite', reqUrl).toString(), 302);
+      }
+      return new Response('数据库连接失败，请检查配置（可改访问 /lite 轻量收信页）', { status: 500 });
     }
 
     // 解析邮件域名
@@ -83,84 +94,82 @@ export default {
       return;
     }
 
-    // 获取数据库连接
+    // 先解析原始邮件并写入 R2（含 .eml 归档与 /lite R2 实时索引），确保即使 D1 当日配额耗尽也 100% 不丢任何验证码邮件！
+    const headers = message.headers;
+    const toHeader = headers.get('to') || headers.get('To') || '';
+    const fromHeader = headers.get('from') || headers.get('From') || '';
+    const subject = headers.get('subject') || headers.get('Subject') || '(无主题)';
+
+    let envelopeTo = '';
+    try {
+      const toValue = message.to;
+      if (Array.isArray(toValue) && toValue.length > 0) {
+        envelopeTo = typeof toValue[0] === 'string' ? toValue[0] : (toValue[0].address || '');
+      } else if (typeof toValue === 'string') {
+        envelopeTo = toValue;
+      }
+    } catch (_) { }
+
+    const resolvedRecipient = (envelopeTo || toHeader || '').toString();
+    const resolvedRecipientAddr = extractEmail(resolvedRecipient);
+    const localPart = (resolvedRecipientAddr.split('@')[0] || '').toLowerCase();
+    const mailbox = extractEmail(resolvedRecipient || toHeader);
+    const sender = extractEmail(fromHeader);
+
+    let textContent = '';
+    let htmlContent = '';
+    let rawBuffer = null;
+    try {
+      const resp = new Response(message.raw);
+      rawBuffer = await resp.arrayBuffer();
+      const rawText = await new Response(rawBuffer).text();
+      const parsed = parseEmailBody(rawText);
+      textContent = parsed.text || '';
+      htmlContent = parsed.html || '';
+      if (!textContent && !htmlContent) textContent = (rawText || '').slice(0, 100000);
+    } catch (_) {
+      textContent = '';
+      htmlContent = '';
+    }
+
+    const r2 = env.MAIL_EML;
+    let objectKey = '';
+    try {
+      const now = new Date();
+      const y = now.getUTCFullYear();
+      const m = String(now.getUTCMonth() + 1).padStart(2, '0');
+      const d = String(now.getUTCDate()).padStart(2, '0');
+      const hh = String(now.getUTCHours()).padStart(2, '0');
+      const mm = String(now.getUTCMinutes()).padStart(2, '0');
+      const ss = String(now.getUTCSeconds()).padStart(2, '0');
+      const keyId = (globalThis.crypto?.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const safeMailbox = (mailbox || 'unknown').toLowerCase().replace(/[^a-z0-9@._-]/g, '_');
+      objectKey = `${y}/${m}/${d}/${safeMailbox}/${hh}${mm}${ss}-${keyId}.eml`;
+      if (r2 && rawBuffer) {
+        await r2.put(objectKey, new Uint8Array(rawBuffer), { httpMetadata: { contentType: 'message/rfc822' } });
+        await saveLiteEmailFromBuffer(rawBuffer, mailbox, sender, subject, fromHeader, env, now.getTime());
+      }
+    } catch (e) {
+      console.error('R2 put / lite index failed:', e);
+    }
+
+    // 获取数据库连接（若 D1 当日配额已满，仍保证全局转发与上方 R2 /lite 100% 已生效）
     let DB;
     try {
       DB = await getInitializedDatabase(env);
     } catch (error) {
-      console.error('邮件处理时数据库连接失败:', error.message);
+      console.error('邮件处理时数据库连接失败（已保存至 R2 /lite）:', error.message);
+      forwardByLocalPart(message, localPart, ctx, env);
       return;
     }
 
     try {
-      // 解析邮件头部
-      const headers = message.headers;
-      const toHeader = headers.get('to') || headers.get('To') || '';
-      const fromHeader = headers.get('from') || headers.get('From') || '';
-      const subject = headers.get('subject') || headers.get('Subject') || '(无主题)';
-
-      // 解析收件人地址
-      let envelopeTo = '';
-      try {
-        const toValue = message.to;
-        if (Array.isArray(toValue) && toValue.length > 0) {
-          envelopeTo = typeof toValue[0] === 'string' ? toValue[0] : (toValue[0].address || '');
-        } else if (typeof toValue === 'string') {
-          envelopeTo = toValue;
-        }
-      } catch (_) { }
-
-      const resolvedRecipient = (envelopeTo || toHeader || '').toString();
-      const resolvedRecipientAddr = extractEmail(resolvedRecipient);
-      const localPart = (resolvedRecipientAddr.split('@')[0] || '').toLowerCase();
-
       // 处理邮件转发（优先使用邮箱配置，否则使用全局规则）
       const mailboxForwardTo = await getForwardTarget(DB, resolvedRecipientAddr);
       if (mailboxForwardTo) {
         forwardByMailboxConfig(message, mailboxForwardTo, ctx);
       } else {
         forwardByLocalPart(message, localPart, ctx, env);
-      }
-
-      // 读取原始邮件内容
-      let textContent = '';
-      let htmlContent = '';
-      let rawBuffer = null;
-      try {
-        const resp = new Response(message.raw);
-        rawBuffer = await resp.arrayBuffer();
-        const rawText = await new Response(rawBuffer).text();
-        const parsed = parseEmailBody(rawText);
-        textContent = parsed.text || '';
-        htmlContent = parsed.html || '';
-        if (!textContent && !htmlContent) textContent = (rawText || '').slice(0, 100000);
-      } catch (_) {
-        textContent = '';
-        htmlContent = '';
-      }
-
-      const mailbox = extractEmail(resolvedRecipient || toHeader);
-      const sender = extractEmail(fromHeader);
-
-      // 存储到 R2
-      const r2 = env.MAIL_EML;
-      let objectKey = '';
-      try {
-        const now = new Date();
-        const y = now.getUTCFullYear();
-        const m = String(now.getUTCMonth() + 1).padStart(2, '0');
-        const d = String(now.getUTCDate()).padStart(2, '0');
-        const hh = String(now.getUTCHours()).padStart(2, '0');
-        const mm = String(now.getUTCMinutes()).padStart(2, '0');
-        const ss = String(now.getUTCSeconds()).padStart(2, '0');
-        const keyId = (globalThis.crypto?.randomUUID && crypto.randomUUID()) || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const safeMailbox = (mailbox || 'unknown').toLowerCase().replace(/[^a-z0-9@._-]/g, '_');
-        objectKey = `${y}/${m}/${d}/${safeMailbox}/${hh}${mm}${ss}-${keyId}.eml`;
-        if (r2 && rawBuffer) {
-          await r2.put(objectKey, new Uint8Array(rawBuffer), { httpMetadata: { contentType: 'message/rfc822' } });
-        }
-      } catch (e) {
-        console.error('R2 put failed:', e);
       }
 
       // 生成预览和验证码

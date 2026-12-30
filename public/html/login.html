@@ -89,6 +89,10 @@
             .then(function(r){
               clearTimeout(tid);
               if (r && r.ok){ location.replace('/'); return; }
+              if (r && r.status === 500 && location.search.indexOf('full=1') === -1){
+                location.replace('/lite');
+                return;
+              }
               document.documentElement.classList.remove('precheck-hide');
             })
             .catch(function(){ try{ document.documentElement.classList.remove('precheck-hide'); }catch(_){ } });
@@ -116,6 +120,7 @@
           账号：guest，密码： admin，将进入观看模式。
         </div>
         <button id="login" class="btn">登录</button>
+        <a href="/lite" style="display:block;margin-top:10px;text-align:center;padding:10px 12px;border-radius:10px;background:rgba(16,185,129,0.16);border:1px solid rgba(16,185,129,0.45);color:#34d399;text-decoration:none;font-size:13px;font-weight:600;">⚡ 轻量收信页（R2 直连 · 零配额限制）</a>
       </div>
     </div>
     <div id="toast" class="toast"></div>
